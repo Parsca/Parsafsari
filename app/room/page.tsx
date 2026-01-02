@@ -36,8 +36,8 @@ const i18n = {
     inputPh: 'Type a question…',
     send: 'Send',
     rightTitle: 'Frequent questions',
-    rightSub: 'Click to expand. CV opens the laptop + overlay.',
-    footerHint: 'When a section is expanded, others hide. Collapse with ▲.',
+    rightSub: 'Click to expand.',
+    footerHint: '.',
     skills: 'Skills',
     about: 'About this website',
     cv: 'CV',
@@ -77,8 +77,8 @@ const i18n = {
     inputPh: 'Scrivi una domanda…',
     send: 'Invia',
     rightTitle: 'Domande frequenti',
-    rightSub: 'Clicca per espandere. CV apre il laptop + overlay.',
-    footerHint: 'Quando una sezione è aperta, le altre si nascondono. Chiudi con ▲.',
+    rightSub: 'Clicca per espandere.',
+    footerHint: '.',
     skills: 'Competenze',
     about: 'Informazioni sul sito',
     cv: 'CV',
@@ -721,17 +721,23 @@ function AvatarRig({
   pos,
   yawDeg = 0,
   extraYawRef,
+  talkPulseRef, // ✅ added
 }: {
   introDone: boolean
   pos: [number, number, number]
   yawDeg?: number
   extraYawRef: React.MutableRefObject<number>
+  talkPulseRef: React.MutableRefObject<number>
 }) {
   const gltf = useGLTF('/models/avatar.glb')
   const groupRef = useRef<THREE.Group>(null!)
   const { actions } = useAnimations(gltf.animations, groupRef)
 
   const AVATAR_SCALE = 0.0204
+
+  // ✅ talking trigger state (ref-based so it won't re-render)
+  const lastPulse = useRef(0)
+  const talkUntil = useRef(0)
 
   useEffect(() => {
     const box = new THREE.Box3().setFromObject(gltf.scene)
@@ -743,7 +749,7 @@ function AvatarRig({
     gltf.scene.position.sub(center)
   }, [gltf.scene])
 
-  useFrame(() => {
+  useFrame((_, delta) => {
     if (!groupRef.current) return
     groupRef.current.position.set(pos[0], pos[1], pos[2])
     groupRef.current.scale.setScalar(AVATAR_SCALE)
@@ -751,6 +757,31 @@ function AvatarRig({
     const baseYaw = THREE.MathUtils.degToRad(yawDeg)
     const extraYaw = extraYawRef.current || 0
     groupRef.current.rotation.set(0, baseYaw + extraYaw, 0)
+
+    // ✅ Trigger "talking" when ChatPanel says a reply arrived
+    if (actions) {
+      const pulse = talkPulseRef.current
+      if (pulse && pulse !== lastPulse.current) {
+        lastPulse.current = pulse
+        talkUntil.current = performance.now() + 1600
+
+        const talking = actions['talking']
+        if (talking) {
+          // fade out others
+          Object.values(actions).forEach((a) => a && a !== talking && a.fadeOut(0.15))
+          talking.reset().setLoop(THREE.LoopOnce, 1).fadeIn(0.12).play()
+          talking.clampWhenFinished = true
+        }
+      }
+
+      if (talkUntil.current && performance.now() > talkUntil.current) {
+        talkUntil.current = 0
+        const idle = actions['sitting idle']
+        const typing = actions['typing']
+        if (introDone) idle?.reset().setLoop(THREE.LoopRepeat, Infinity).fadeIn(0.18).play()
+        else typing?.reset().setLoop(THREE.LoopRepeat, Infinity).fadeIn(0.18).play()
+      }
+    }
   })
 
   useEffect(() => {
@@ -950,6 +981,9 @@ export default function Home() {
   const AVATAR_YAW_DEG = -10
   const avatarExtraYawRef = useRef(0)
 
+  // ✅ added: pulse ref for talking trigger
+  const talkPulseRef = useRef(0)
+
   const panelsVisible = introDone && !cvOpen
 
   useEffect(() => {
@@ -1008,6 +1042,10 @@ export default function Home() {
         inputPlaceholder={t.inputPh}
         sendLabel={t.send}
         initialAssistantMessage={t.chatTemplateA}
+        // ✅ when assistant replies, trigger talking
+        onAssistantReply={() => {
+          talkPulseRef.current = Date.now()
+        }}
       />
 
       {/* Right FAQ */}
@@ -1068,7 +1106,13 @@ export default function Home() {
             </Suspense>
 
             <Suspense fallback={null}>
-              <AvatarRig introDone={introDone} pos={AVATAR_POS} yawDeg={AVATAR_YAW_DEG} extraYawRef={avatarExtraYawRef} />
+              <AvatarRig
+                introDone={introDone}
+                pos={AVATAR_POS}
+                yawDeg={AVATAR_YAW_DEG}
+                extraYawRef={avatarExtraYawRef}
+                talkPulseRef={talkPulseRef} // ✅ added
+              />
             </Suspense>
 
             <SmoothChairAndAvatarRotateOnIntroDone

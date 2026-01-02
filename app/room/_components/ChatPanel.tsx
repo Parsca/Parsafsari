@@ -1,4 +1,4 @@
-// app/room/ChatPanel.tsx
+// app/room/_components/ChatPanel.tsx
 'use client'
 
 import React, { useEffect, useRef, useState } from 'react'
@@ -54,15 +54,16 @@ function PanelShell({
 const t = {
   EN: {
     leftTitle: 'Ask questions from my AI',
-    leftSub: 'Recruiter-friendly. Slightly less boring than a PDF.',
+    leftSub: 'ever wondered how a live pdf could feel like ? this could be it! ask some questions about me.',
     inputPh: 'Type a question…',
     send: 'Send',
     boot:
-      'Ask anything about Parsa, his work, or why this website is a 3D room instead of the usual beige LinkedIn wallpaper.',
+      'Ask anything about me, my work, or why this website is a 3D room instead of the usual beige LinkedIn wallpaper.',
   },
   IT: {
     leftTitle: 'Fai domande alla mia AI',
-    leftSub: 'Pensata per recruiter. Un po’ meno noiosa del PDF.',
+    leftSub: 'i sei mai chiesto come potrebbe sembrare un PDF vivo?\n' +
+        'Potrebbe essere proprio questo. Fai qualche domanda su di me.',
     inputPh: 'Scrivi una domanda…',
     send: 'Invia',
     boot:
@@ -70,13 +71,7 @@ const t = {
   },
 } as const
 
-export default function ChatPanel({
-  lang,
-  show,
-}: {
-  lang: Lang
-  show: boolean
-}) {
+export default function ChatPanel({ lang, show }: { lang: Lang; show: boolean }) {
   const [messages, setMessages] = useState<ChatMsg[]>([{ role: 'assistant', text: t[lang].boot }])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
@@ -104,15 +99,16 @@ export default function ChatPanel({
     setDraft('')
     setError(null)
 
+    // IMPORTANT: build nextMessages synchronously so the API gets the latest user input
+    const nextMessages: ChatMsg[] = [...messages, { role: 'user', text }]
+
     // optimistic UI
-    setMessages((m) => [...m, { role: 'user', text }])
+    setMessages(nextMessages)
     setBusy(true)
 
     try {
-      // convert to API format
-      const apiMessages = messages
-        .slice(-10)
-        .map((m) => ({ role: m.role, content: m.text }))
+      // convert to API format from the up-to-date array (NOT stale state)
+      const apiMessages = nextMessages.slice(-10).map((m) => ({ role: m.role, content: m.text }))
 
       const res = await fetch('/api/chat', {
         method: 'POST',
@@ -120,7 +116,6 @@ export default function ChatPanel({
         body: JSON.stringify({
           model: 'gpt-5-mini', // cheapest sensible default
           messages: apiMessages,
-          userText: text,
           lang,
         }),
       })
@@ -222,11 +217,7 @@ export default function ChatPanel({
           </div>
         )}
 
-        {error && (
-          <div style={{ fontFamily: uiFont, fontSize: 12, color: 'rgba(255,120,120,0.9)' }}>
-            {error}
-          </div>
-        )}
+        {error && <div style={{ fontFamily: uiFont, fontSize: 12, color: 'rgba(255,120,120,0.9)' }}>{error}</div>}
       </div>
 
       <div

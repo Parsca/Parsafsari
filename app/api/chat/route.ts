@@ -3,7 +3,6 @@ import { NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import portfolioEN from '@/data/portfolio.en.json'
 
-
 export const runtime = 'nodejs' // OpenAI SDK requires Node runtime
 
 // --------------------
@@ -55,7 +54,6 @@ function rateLimit(key: string, limit: number, windowMs: number) {
 // --------------------
 const PORTFOLIO_FACTS = portfolioEN
 
-
 // --------------------
 // System instruction
 // --------------------
@@ -77,6 +75,7 @@ Rules:
 - If off-topic:
   answer briefly if harmless, then steer back to portfolio context.
 - Keep answers recruiter-relevant and efficient.
+-Always respond with the final answer text. Do not spend the token budget on internal reasoning.
 `.trim()
 
 // --------------------
@@ -95,16 +94,36 @@ function trimMessages(messages: Msg[], maxTurns = 10): Msg[] {
     .slice(-maxTurns)
 }
 
+/**
+ * Robustly extract text from Responses API output.
+ * Uses output_text when available, else walks response.output content blocks.
+ */
+function extractReplyText(response: any): string {
+  const direct = (response?.output_text ?? '').toString().trim()
+  if (direct) return direct
+
+  const chunks: string[] = []
+  const out = response?.output
+  if (Array.isArray(out)) {
+    for (const item of out) {
+      const content = item?.content
+      if (!Array.isArray(content)) continue
+      for (const c of content) {
+        if (typeof c?.text === 'string' && c.text.trim()) chunks.push(c.text)
+      }
+    }
+  }
+
+  return chunks.join('\n').trim()
+}
+
 // --------------------
 // POST handler
 // --------------------
 export async function POST(req: Request) {
   try {
     if (!process.env.OPENAI_API_KEY) {
-      return NextResponse.json(
-        { error: 'Missing OPENAI_API_KEY on server' },
-        { status: 500 }
-      )
+      return NextResponse.json({ error: 'Missing OPENAI_API_KEY on server' }, { status: 500 })
     }
 
     // ---- rate limit
@@ -135,9 +154,7 @@ export async function POST(req: Request) {
       { role: 'system', content: SYSTEM_PROMPT },
       {
         role: 'system',
-        content: `Portfolio facts (ground truth): ${JSON.stringify(
-          PORTFOLIO_FACTS
-        )}`,
+        content: `Portfolio facts (ground truth): ${JSON.stringify(PORTFOLIO_FACTS)}`,
       },
       ...messages.map((m) => ({
         role: m.role,
@@ -150,16 +167,43 @@ export async function POST(req: Request) {
       model: 'gpt-5-mini',
       input,
       max_output_tokens: 450,
+      reasoning: { effort: 'low' },
       store: false,
     })
 
-    const reply = response.output_text?.trim()
+    const reply = extractReplyText(response)
+
+    // Debug logs (dev only but safe enough for now)
+    const usage = (response as any)?.usage
+    console.log('[api/chat] usage:', usage)
+    console.log('[api/chat] output_text_len:', (response as any)?.output_text?.length ?? 0)
+    // Limit log size so your terminal doesn't die
+    console.log('[api/chat] output_preview:', JSON.stringify((response as any)?.output ?? null).slice(0, 4000))
+
+    // If model returned no text, DON'T pretend it's fine.
+    if (!reply) {
+      console.error('[api/chat] Empty reply. Full response:', JSON.stringify(response, null, 2).slice(0, 6000))
+      return NextResponse.json(
+        {
+          error: 'Empty reply from model',
+          meta: {
+            model: 'gpt-5-mini',
+            remainingInWindow: rl.remaining,
+            usage,
+            outputTextLen: (response as any)?.output_text?.length ?? 0,
+          },
+        },
+        { status: 502 }
+      )
+    }
 
     return NextResponse.json({
-      reply: reply || 'I got nothing back. Which is… impressive.',
+      reply,
       meta: {
         model: 'gpt-5-mini',
         remainingInWindow: rl.remaining,
+        usage,
+        outputTextLen: reply.length,
       },
     })
   } catch (err: any) {

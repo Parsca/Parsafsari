@@ -1,12 +1,52 @@
 'use client'
 
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useEffect, useMemo, useState } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
-import { PointerLockControls, OrbitControls, useGLTF } from '@react-three/drei'
+import { useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
+import { useRouter } from 'next/navigation'
 
-function Room() {
+declare global {
+  interface Window {
+    __AUDIO__?: {
+      ensurePlay: () => void
+      rampTo: (target: number, ms: number) => void
+      isReady: () => boolean
+    }
+  }
+}
+
+/** ===== Corridor waypoints (YOUR COORDS) ===== */
+const START_POS = new THREE.Vector3(-0.144, 1.334, 0.75)
+const START_LOOK = new THREE.Vector3(-0.126, 1.226, -0.244)
+
+const MAIN_DOOR_POS = new THREE.Vector3(-0.051, 1.334, -4.404)
+const MAIN_DOOR_LOOK = new THREE.Vector3(0.942, 1.246, -4.479)
+
+const MAIN_DOOR_FORWARD = new THREE.Vector3().subVectors(MAIN_DOOR_LOOK, MAIN_DOOR_POS).normalize()
+const INSIDE_DOOR_POS = new THREE.Vector3().copy(MAIN_DOOR_POS).add(MAIN_DOOR_FORWARD.multiplyScalar(0.9))
+
+function Corridor() {
   const { scene } = useGLTF('/models/corridor.glb')
+
+  useEffect(() => {
+    scene.traverse((obj: any) => {
+      if (!obj?.isMesh) return
+      if (obj.name !== 'Cube') return
+
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+      for (const m of mats) {
+        if (!m) continue
+        if (m.color) m.color.setRGB(1, 1, 1)
+        if ('emissive' in m && m.emissive) m.emissive.setRGB(0.25, 0.25, 0.25)
+        if ('emissiveIntensity' in m) m.emissiveIntensity = 1
+        if ('roughness' in m) m.roughness = 0.28
+        if ('metalness' in m) m.metalness = 0.0
+        m.needsUpdate = true
+      }
+    })
+  }, [scene])
+
   return <primitive object={scene} />
 }
 
@@ -54,105 +94,125 @@ function CenterMessage({
   )
 }
 
-/** HUD stats updater (must run inside Canvas) */
-function CameraStatsUpdater({
-  enabled,
-  onUpdate,
+function SubtitleLine({
+  text,
+  opacity,
+  zIndex = 10001,
 }: {
-  enabled: boolean
-  onUpdate: (s: string) => void
+  text: string
+  opacity: number
+  zIndex?: number
 }) {
-  const last = useRef('')
-
-  useFrame(({ camera }) => {
-    if (!enabled) return
-
-    const p = camera.position
-    const r = camera.rotation
-    const yawDeg = THREE.MathUtils.radToDeg(r.y)
-
-    const dir = new THREE.Vector3()
-    camera.getWorldDirection(dir)
-    const target = new THREE.Vector3().copy(p).add(dir.multiplyScalar(1.0))
-
-    const s = `pos: [${p.x.toFixed(3)}, ${p.y.toFixed(3)}, ${p.z.toFixed(3)}]
-rot: [${r.x.toFixed(3)}, ${r.y.toFixed(3)}, ${r.z.toFixed(3)}]
-yaw(deg): ${yawDeg.toFixed(1)}
-lookAt: [${target.x.toFixed(3)}, ${target.y.toFixed(3)}, ${target.z.toFixed(3)}]`
-
-    if (s !== last.current) {
-      last.current = s
-      onUpdate(s)
-    }
-  })
-
-  return null
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        display: 'grid',
+        placeItems: 'center',
+        pointerEvents: 'none',
+        zIndex,
+        opacity,
+        transition: 'opacity 1500ms ease',
+      }}
+    >
+      <div
+        style={{
+          marginTop: 86,
+          textAlign: 'center',
+          color: 'rgba(255,255,255,0.75)',
+          fontFamily:
+            '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+          fontWeight: 500,
+          letterSpacing: '-0.01em',
+          lineHeight: 1.2,
+          fontSize: 'clamp(13px, 1.6vw, 18px)',
+          textShadow: '0 8px 40px rgba(0,0,0,0.6)',
+          padding: '0 24px',
+        }}
+      >
+        {text}
+      </div>
+    </div>
+  )
 }
 
-/**
- * FPS-ish free movement:
- * - Click to lock mouse (PointerLockControls)
- * - WASD move
- * - Shift = faster
- * - Space = up, Ctrl = down (debug fly mode)
- */
-function FreeFlyControls({
+/** ===== Cinematic corridor camera ===== */
+function CorridorCinematic({
   enabled,
-  speed = 2.2,
-  sprint = 4.2,
+  onEntered,
 }: {
   enabled: boolean
-  speed?: number
-  sprint?: number
+  onEntered: () => void
 }) {
-  const keys = useRef<Record<string, boolean>>({})
-  const v = useMemo(() => new THREE.Vector3(), [])
-  const dir = useMemo(() => new THREE.Vector3(), [])
-  const right = useMemo(() => new THREE.Vector3(), [])
-  const up = useMemo(() => new THREE.Vector3(0, 1, 0), [])
   const { camera } = useThree()
 
-  useEffect(() => {
-    const down = (e: KeyboardEvent) => (keys.current[e.code] = true)
-    const upk = (e: KeyboardEvent) => (keys.current[e.code] = false)
-    window.addEventListener('keydown', down)
-    window.addEventListener('keyup', upk)
-    return () => {
-      window.removeEventListener('keydown', down)
-      window.removeEventListener('keyup', upk)
-    }
-  }, [])
+  const tRef = useMemo(() => ({ t: 0 }), [])
+  const phaseRef = useMemo(() => ({ phase: 'init' as 'init' | 'walk' | 'enter' | 'done' }), [])
+
+  const p = useMemo(() => new THREE.Vector3(), [])
+  const look = useMemo(() => new THREE.Vector3(), [])
+  const tmp = useMemo(() => new THREE.Vector3(), [])
+
+  const HOLD_AT_START = 0.55
+  const WALK_DUR = 7.5
+  const ENTER_DUR = 1.6
 
   useFrame((_, delta) => {
     if (!enabled) return
+    const dt = Math.min(Math.max(delta, 0), 0.05)
 
-    const k = keys.current
-    const isSprint = !!(k.ShiftLeft || k.ShiftRight)
-    const spd = isSprint ? sprint : speed
-    const step = spd * delta
+    if (phaseRef.phase === 'init') {
+      camera.position.copy(START_POS)
+      camera.lookAt(START_LOOK)
+      tRef.t += dt
+      if (tRef.t >= HOLD_AT_START) {
+        phaseRef.phase = 'walk'
+        tRef.t = 0
+      }
+      return
+    }
 
-    // forward direction (flattened)
-    camera.getWorldDirection(dir)
-    dir.y = 0
-    dir.normalize()
+    if (phaseRef.phase === 'walk') {
+      tRef.t += dt
+      const k = THREE.MathUtils.clamp(tRef.t / WALK_DUR, 0, 1)
+      const eased = k * k * (3 - 2 * k)
 
-    // right direction
-    right.copy(dir).cross(up).normalize()
+      p.lerpVectors(START_POS, MAIN_DOOR_POS, eased)
+      camera.position.copy(p)
 
-    v.set(0, 0, 0)
+      look.lerpVectors(START_LOOK, MAIN_DOOR_LOOK, eased)
+      camera.lookAt(look)
 
-    if (k.KeyW) v.add(dir)
-    if (k.KeyS) v.sub(dir)
-    if (k.KeyD) v.add(right)
-    if (k.KeyA) v.sub(right)
+      if (k >= 1) {
+        phaseRef.phase = 'enter'
+        tRef.t = 0
+      }
+      return
+    }
 
-    // fly vertical (debug)
-    if (k.Space) v.y += 1
-    if (k.ControlLeft || k.ControlRight) v.y -= 1
+    if (phaseRef.phase === 'enter') {
+      tRef.t += dt
+      const k = THREE.MathUtils.clamp(tRef.t / ENTER_DUR, 0, 1)
+      const eased = k * k * (3 - 2 * k)
 
-    if (v.lengthSq() > 0) {
-      v.normalize().multiplyScalar(step)
-      camera.position.add(v)
+      p.lerpVectors(MAIN_DOOR_POS, INSIDE_DOOR_POS, eased)
+      camera.position.copy(p)
+
+      tmp.copy(MAIN_DOOR_POS).add(
+        new THREE.Vector3()
+          .subVectors(MAIN_DOOR_LOOK, MAIN_DOOR_POS)
+          .normalize()
+          .multiplyScalar(2.0),
+      )
+      look.lerpVectors(MAIN_DOOR_LOOK, tmp, eased * 0.65)
+      camera.lookAt(look)
+
+      if (k >= 1) {
+        phaseRef.phase = 'done'
+        onEntered()
+      }
+      return
     }
   })
 
@@ -160,195 +220,125 @@ function FreeFlyControls({
 }
 
 export default function Home() {
+  const router = useRouter()
+
   const [sceneMounted, setSceneMounted] = useState(false)
-  const [introOpacity, setIntroOpacity] = useState(0)
   const [sceneOpacity, setSceneOpacity] = useState(0)
 
-  // HUD
-  const [camStats, setCamStats] = useState('')
-  const [hudVisible, setHudVisible] = useState(true)
+  const [introOpacity, setIntroOpacity] = useState(0)
+  const [clickOpacity, setClickOpacity] = useState(0)
+  const [tourOpacity, setTourOpacity] = useState(0)
 
-  // controls mode: "free" (pointer lock + wasd) or "orbit"
-  const [mode, setMode] = useState<'free' | 'orbit'>('free')
+  const [cinematicEnabled, setCinematicEnabled] = useState(false)
 
-  // audio
-  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const [blackFade, setBlackFade] = useState(true)
+  const [finalFadeOut, setFinalFadeOut] = useState(false)
 
+  // Intro timing (your last version minus 1s)
   useEffect(() => {
     setIntroOpacity(1)
+    setClickOpacity(1)
 
-    const tMount = window.setTimeout(() => {
-      setSceneMounted(true)
-      window.setTimeout(() => setSceneOpacity(1), 60)
+    const tMount = window.setTimeout(() => setSceneMounted(true), 650)
 
-      // muted autoplay attempt
-      const a = audioRef.current
-      if (a) {
-        a.loop = true
-        a.currentTime = 0
-        a.muted = true
-        a.volume = 0
-        a.play().catch(() => {})
-      }
-    }, 250)
+    const FADE_IN = 1500
+    const EXTRA_FADE_IN = 1500
+    const HOLD = 3000
+    const TOTAL_MINUS = 1000
 
-    return () => window.clearTimeout(tMount)
+    const tFadeOutStart = window.setTimeout(() => {
+      setIntroOpacity(0)
+      setClickOpacity(0)
+
+      setBlackFade(false)
+      setSceneOpacity(1)
+
+      window.setTimeout(() => setCinematicEnabled(true), 1500)
+    }, Math.max(400, FADE_IN + EXTRA_FADE_IN + HOLD - TOTAL_MINUS))
+
+    return () => {
+      window.clearTimeout(tMount)
+      window.clearTimeout(tFadeOutStart)
+    }
   }, [])
 
-  // silent unmute + volume ramp on first interaction (no UI)
+  // Click-to-sound: talk to AudioShell (persistent audio)
   useEffect(() => {
     const handler = () => {
-      const a = audioRef.current
-      if (!a) return
-
-      a.play().catch(() => {})
-      a.muted = false
-
-      const target = 0.55
-      const start = a.volume || 0
-      const t0 = performance.now()
-      const dur = 1200
-
-      const step = (now: number) => {
-        const k = Math.min((now - t0) / dur, 1)
-        a.volume = start + (target - start) * k
-        if (k < 1) requestAnimationFrame(step)
+      const A = window.__AUDIO__
+      if (A?.isReady()) {
+        A.ensurePlay()
+        A.rampTo(0.55, 1100)
       }
-      requestAnimationFrame(step)
-
       window.removeEventListener('pointerdown', handler)
       window.removeEventListener('keydown', handler)
     }
-
     window.addEventListener('pointerdown', handler)
     window.addEventListener('keydown', handler)
-
     return () => {
       window.removeEventListener('pointerdown', handler)
       window.removeEventListener('keydown', handler)
     }
   }, [])
 
-  // Copy/Print helpers + hotkeys + toggles
-  useEffect(() => {
-    const copy = async () => {
-      const txt = camStats || ''
-      if (!txt) return
-      try {
-        await navigator.clipboard.writeText(txt)
-        console.log('[HUD] Copied camera stats to clipboard.')
-      } catch {
-        console.log('[HUD] Clipboard blocked. Printing instead:\n' + txt)
-      }
-    }
+  const handleCinematicEntered = () => {
+    setCinematicEnabled(false)
 
-    const print = () => {
-      const txt = camStats || ''
-      if (!txt) return
-      console.log('[HUD] Camera stats:\n' + txt)
-    }
+    setTourOpacity(1)
+    window.setTimeout(() => setTourOpacity(0), 2600)
 
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
-      if (tag === 'input' || tag === 'textarea') return
+    // fade to black + then navigate to /room
+    window.setTimeout(() => {
+      setFinalFadeOut(true)
+      setSceneOpacity(0)
 
-      if (e.code === 'KeyC') copy()
-      if (e.code === 'KeyP') print()
+      // wait for fade to mostly complete, then redirect
+      window.setTimeout(() => {
+        router.push('/room')
+      }, 900)
+    }, 3200)
+  }
 
-      // H = toggle HUD
-      if (e.code === 'KeyH') setHudVisible(v => !v)
-
-      // O = toggle orbit/free
-      if (e.code === 'KeyO') setMode(m => (m === 'free' ? 'orbit' : 'free'))
-    }
-
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [camStats])
-
-  // fog tuned so it doesn't turn into a black oil spill again
-  const roomFog = useMemo(() => ({ color: '#0b0b10', near: 1.0, far: 32.0 }), [])
+  const fogCfg = useMemo(() => {
+    return { color: '#0a0b12', near: 0.25, far: 9.0 }
+  }, [])
 
   return (
     <div style={{ width: '100vw', height: '100vh', background: 'black', position: 'relative' }}>
-      <audio ref={audioRef} src="/B.mp3" preload="auto" playsInline />
-
-      {/* Keep your texts */}
-      <CenterMessage text={'Dear visitor, welcome'} opacity={introOpacity} zIndex={10001} />
-      <CenterMessage
-        text={"You're taking a tour inside my room.\nFeel free to walk in and ask any questions."}
-        opacity={0} // kept, hidden in debug mode
-        zIndex={10002}
+      {/* black veil at start */}
+      <div
+        style={{
+          position: 'fixed',
+          inset: 0,
+          pointerEvents: 'none',
+          zIndex: 9998,
+          background: 'black',
+          opacity: blackFade ? 1 : 0,
+          transition: 'opacity 1500ms ease',
+        }}
       />
 
-      {/* HUD */}
-      {hudVisible && (
-        <div
-          style={{
-            position: 'fixed',
-            top: 14,
-            left: 14,
-            zIndex: 10005,
-            color: 'rgba(255,255,255,0.9)',
-            fontFamily:
-              'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
-            fontSize: 12,
-            lineHeight: 1.35,
-            padding: '10px 12px',
-            background: 'rgba(0,0,0,0.55)',
-            border: '1px solid rgba(255,255,255,0.14)',
-            borderRadius: 10,
-            whiteSpace: 'pre',
-            maxWidth: 'min(620px, 92vw)',
-          }}
-        >
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
-            <button
-              onClick={async () => {
-                const txt = camStats || ''
-                if (!txt) return
-                try {
-                  await navigator.clipboard.writeText(txt)
-                } catch {}
-              }}
-              style={btnStyle}
-              title="Copy HUD text (hotkey: C)"
-            >
-              Copy (C)
-            </button>
+      <CenterMessage text={'welcome dear visitor'} opacity={introOpacity} zIndex={10001} />
+      <SubtitleLine text={'click for sound'} opacity={clickOpacity} zIndex={10002} />
 
-            <button
-              onClick={() => {
-                const txt = camStats || ''
-                if (!txt) return
-                console.log('[HUD] Camera stats:\n' + txt)
-              }}
-              style={btnStyle}
-              title="Print HUD text to console (hotkey: P)"
-            >
-              Print (P)
-            </button>
+      <CenterMessage
+        text={"You're taking a tour inside my room.\nFeel free to walk in and ask any questions."}
+        opacity={tourOpacity}
+        zIndex={10003}
+      />
 
-            <button onClick={() => setHudVisible(false)} style={btnStyle} title="Hide HUD (hotkey: H)">
-              Hide (H)
-            </button>
-
-            <button
-              onClick={() => setMode(m => (m === 'free' ? 'orbit' : 'free'))}
-              style={btnStyle}
-              title="Toggle controls (hotkey: O)"
-            >
-              Mode: {mode === 'free' ? 'Free' : 'Orbit'} (O)
-            </button>
-
-            <div style={{ opacity: 0.75, fontSize: 11 }}>
-              Free: click to lock mouse, WASD, Shift sprint, Space/Ctrl fly | Orbit: LMB rotate, RMB pan, Wheel zoom
-            </div>
-          </div>
-
-          {camStats || '...'}
-        </div>
-      )}
+      {/* final fade out before route change */}
+      <div
+        style={{
+          position: 'fixed',
+          inset: 0,
+          pointerEvents: 'none',
+          zIndex: 10004,
+          background: 'black',
+          opacity: finalFadeOut ? 1 : 0,
+          transition: 'opacity 1100ms ease',
+        }}
+      />
 
       {sceneMounted && (
         <div
@@ -356,52 +346,47 @@ export default function Home() {
             width: '100%',
             height: '100%',
             opacity: sceneOpacity,
-            transition: 'opacity 800ms ease',
+            transition: 'opacity 1500ms ease',
           }}
         >
           <Canvas
             shadows
             camera={{
-              position: [0, 1.6, 3.2],
+              position: [START_POS.x, START_POS.y, START_POS.z],
               fov: 60,
               near: 0.03,
               far: 180,
             }}
             gl={{ antialias: true }}
-            onCreated={({ gl }) => {
+            onCreated={({ gl, camera }) => {
+              // Prevent the "first frame looks at ground" snap:
+              camera.position.copy(START_POS)
+              camera.lookAt(START_LOOK)
+              camera.updateProjectionMatrix()
+
               gl.outputColorSpace = THREE.SRGBColorSpace
               gl.toneMapping = THREE.ACESFilmicToneMapping
-              gl.toneMappingExposure = 1.05
+              gl.toneMappingExposure = 0.98
             }}
           >
-            <color attach="background" args={['#050506']} />
-            <fog attach="fog" args={[roomFog.color, roomFog.near, roomFog.far]} />
+            <color attach="background" args={['#090a12']} />
+            <fog attach="fog" args={[fogCfg.color, fogCfg.near, fogCfg.far]} />
 
-            <ambientLight intensity={0.32} />
+            <ambientLight intensity={0.22} />
             <directionalLight
               position={[2.5, 3.5, 2.0]}
-              intensity={0.85}
+              intensity={0.58}
               castShadow
               shadow-mapSize-width={1024}
               shadow-mapSize-height={1024}
             />
-            <pointLight position={[-2, 1.6, -1]} intensity={0.35} distance={18} />
+            <pointLight position={[-2, 1.6, -1]} intensity={0.22} distance={12} />
 
             <Suspense fallback={null}>
-              <Room />
+              <Corridor />
             </Suspense>
 
-            {/* Controls */}
-            {mode === 'free' ? (
-              <>
-                <PointerLockControls />
-                <FreeFlyControls enabled />
-              </>
-            ) : (
-              <OrbitControls enableDamping dampingFactor={0.08} rotateSpeed={0.6} zoomSpeed={0.9} panSpeed={0.65} />
-            )}
-
-            <CameraStatsUpdater enabled onUpdate={setCamStats} />
+            <CorridorCinematic enabled={cinematicEnabled} onEntered={handleCinematicEntered} />
           </Canvas>
         </div>
       )}
@@ -409,16 +394,4 @@ export default function Home() {
   )
 }
 
-const btnStyle: React.CSSProperties = {
-  pointerEvents: 'auto',
-  padding: '6px 10px',
-  borderRadius: 8,
-  border: '1px solid rgba(255,255,255,0.18)',
-  background: 'rgba(255,255,255,0.06)',
-  color: 'rgba(255,255,255,0.92)',
-  cursor: 'pointer',
-  fontSize: 12,
-}
-
-// Optional preload to reduce stutter
 useGLTF.preload('/models/corridor.glb')
