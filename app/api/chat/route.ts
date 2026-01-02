@@ -165,7 +165,7 @@ export async function POST(req: Request) {
     // ---- call OpenAI (CHEAP + SAFE)
     const response = await client.responses.create({
       model: 'gpt-5-mini',
-      input,
+      input: input as any,
       max_output_tokens: 450,
       reasoning: { effort: 'low' },
       store: false,

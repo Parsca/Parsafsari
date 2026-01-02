@@ -13,7 +13,6 @@ export default function AudioShell() {
 
     a.loop = true
     a.preload = 'auto'
-    a.playsInline = true
 
     // restore time
     try {
