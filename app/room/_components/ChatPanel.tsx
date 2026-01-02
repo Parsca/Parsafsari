@@ -71,7 +71,15 @@ const t = {
   },
 } as const
 
-export default function ChatPanel({ lang, show }: { lang: Lang; show: boolean }) {
+export default function ChatPanel({
+  lang,
+  show,
+  onAssistantReply,
+}: {
+  lang: Lang
+  show: boolean
+  onAssistantReply?: () => void
+}) {
   const [messages, setMessages] = useState<ChatMsg[]>([{ role: 'assistant', text: t[lang].boot }])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
@@ -127,8 +135,9 @@ export default function ChatPanel({ lang, show }: { lang: Lang; show: boolean })
         throw new Error(msg)
       }
 
-      const reply = (data?.reply ?? '').toString().trim()
+            const reply = (data?.reply ?? '').toString().trim()
       setMessages((m) => [...m, { role: 'assistant', text: reply || '…' }])
+      onAssistantReply?.()
     } catch (e: any) {
       console.error(e)
       setError(e?.message || 'Chat failed.')

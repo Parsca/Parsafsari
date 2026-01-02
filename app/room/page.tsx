@@ -1033,20 +1033,13 @@ export default function Home() {
 
       {/* Left chat (now extracted) */}
       <ChatPanel
-        lang={lang}
-        show={panelsVisible}
-        uiFont={uiFont}
-        panelFadeMs={PANEL_FADE_MS}
-        title={t.leftTitle}
-        subtitle={t.leftSub}
-        inputPlaceholder={t.inputPh}
-        sendLabel={t.send}
-        initialAssistantMessage={t.chatTemplateA}
-        // ✅ when assistant replies, trigger talking
-        onAssistantReply={() => {
-          talkPulseRef.current = Date.now()
-        }}
-      />
+  lang={lang}
+  show={panelsVisible}
+  onAssistantReply={() => {
+    talkPulseRef.current = Date.now()
+  }}
+    />
+
 
       {/* Right FAQ */}
       <RightFaqPanel
